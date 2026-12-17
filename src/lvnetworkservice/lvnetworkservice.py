@@ -12,7 +12,19 @@ from esdl import EnergySystem
 import networkx as nx
 import dss
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import re
+
+# Voltage band (p.u.) within which every load stays constant power (Model=1). Outside it OpenDSS
+# turns the load into a constant impedance. The OpenDSS defaults (0.95 / 1.05) are too narrow for
+# LV feeders; these are the values of the old-lv-service branch. Set per load, not globally.
+LOAD_VOLTAGE_LIMITS = "Vminpu=0.60 Vmaxpu=1.50"
+
+# Number of decimals of the per-phase output fields.
+OUTPUT_DECIMALS = 3
+
+# Connection buses with a voltage below this value [V] are reported as "no voltage".
+NO_VOLTAGE_THRESHOLD_V = 1.0
 
 @dataclass
 class DssCircuitProperties:
@@ -28,6 +40,13 @@ class PowerFlowResult:
     transformer_power : List[float]
     total_line_current_lim : List[float]
     transformer_power_lim : List[float]
+    # Per line: [I1, I2, I3] or [I1, I2, I3, IN] in A, terminal 1.
+    line_phase_currents : List[List[float]] = field(default_factory=list)
+    # Per transformer: [P1, P2, P3, Q1, Q2, Q3] secondary side, kW / kvar, positive towards the homes.
+    transformer_phase_powers : List[List[float]] = field(default_factory=list)
+    # Per connection bus: {phase: |V_phase - V_neutral|} in V, only phases the home has.
+    connection_phase_neutral_voltages : dict = field(default_factory=dict)
+    converged : bool = True
 
 class CalculationServiceLVNetwork(HelicsSimulationExecutor):
 
@@ -67,6 +86,13 @@ class CalculationServiceLVNetwork(HelicsSimulationExecutor):
         self.all_node_names : List[str] = []
         self.all_line_names : List[str] = []
         self.all_transformer_names : List[str] = []
+        self.node_index : dict[str, int] = {}
+        # Lower-case connection bus name -> phases the home has (1, 2 and/or 3).
+        self.connection_bus_phases : dict[str, List[int]] = {}
+        # Lower-case names of lines whose line code has no Normamps (no `_limit` field is written).
+        self.unrated_line_names : set[str] = set()
+        self.line_code_file_name = "LineCode.dss"
+        self.checked_connection_voltages = False
         self.dss_file_name = "main.dss"
 
     def get_assets_of_type(self, assets : List[esdl.Asset], type):
@@ -84,6 +110,45 @@ class CalculationServiceLVNetwork(HelicsSimulationExecutor):
         self.all_node_names = self.dss_engine.ActiveCircuit.AllNodeNames
         self.all_line_names = self.dss_engine.ActiveCircuit.Lines.AllNames
         self.all_transformer_names = self.dss_engine.ActiveCircuit.Transformers.AllNames
+        self.node_index = {name : i for i, name in enumerate(self.all_node_names)}
+        self.unrated_line_names = self.find_unrated_lines()
+        self.checked_connection_voltages = False
+
+    def read_line_codes_without_normamps(self) -> set[str]:
+        """Return the lower-case names of the line codes in the line code file that do not set Normamps.
+        OpenDSS then uses its default rating, which is not a real cable rating."""
+        line_code_path = Path(self.line_code_file_name)
+        if not line_code_path.exists():
+            LOGGER.warning(f"Line code file {line_code_path} not found; all lines get a _limit field")
+            return set()
+        definitions : dict[str, str] = {}
+        current_code = None
+        with open(line_code_path, "r") as f:
+            for line in f:
+                stripped = line.strip()
+                match = re.match(r"new\s+linecode\.(\S+)", stripped, re.IGNORECASE)
+                if match:
+                    current_code = match.group(1).lower()
+                    definitions[current_code] = stripped
+                elif stripped.startswith("~") and current_code is not None:
+                    definitions[current_code] += " " + stripped
+                elif stripped:
+                    current_code = None
+        return {code for code, definition in definitions.items() if "normamps" not in definition.lower()}
+
+    def find_unrated_lines(self) -> set[str]:
+        codes_without_rating = self.read_line_codes_without_normamps()
+        unrated_lines = set()
+        lines = self.dss_engine.ActiveCircuit.Lines
+        if len(codes_without_rating) > 0 and lines.Count > 0:
+            index = lines.First
+            while index > 0:
+                if lines.LineCode.lower() in codes_without_rating:
+                    unrated_lines.add(lines.Name.lower())
+                index = lines.Next
+        if len(unrated_lines) > 0:
+            LOGGER.info(f"No _limit field for {len(unrated_lines)} lines without a rating in their line code: {sorted(unrated_lines)}")
+        return unrated_lines
 
     def generate_dss_electricity_cable(self, cable : esdl.ElectricityCable, bus_from : esdl.Joint, bus_to : esdl.Joint, include_ground = True):
         phases_specifications = '.1.2.3.4' if include_ground else '.1.2.3'
@@ -269,20 +334,33 @@ class CalculationServiceLVNetwork(HelicsSimulationExecutor):
             e_connection = self.get_assets_of_type(a.asset, esdl.EConnection)[0]
             self.ems_list[e_connection.id] = []
             name = e_connection.name
+            self.connection_bus_phases[name.lower()] = self.get_phases_of_building(a)
             for electricity_demand in self.get_assets_of_type(a.asset, esdl.ElectricityDemand):
                 # van 10 kv naar 0.4 kv basen
                 lines.append(
-                    'New Load.{name}_Ph1 Bus1={bus}.1.4 Phases=1 Conn=wye Model=1 kV=0.23 kW=1 kvar=0.0 \n'.format(
-                        name=name, bus=name))
+                    'New Load.{name}_Ph1 Bus1={bus}.1.4 Phases=1 Conn=wye Model=1 kV=0.23 kW=1 kvar=0.0 {limits} \n'.format(
+                        name=name, bus=name, limits=LOAD_VOLTAGE_LIMITS))
                 lines.append(
-                    'New Load.{name}_Ph2 Bus1={bus}.2.4 Phases=1 Conn=wye Model=1 kV=0.23 kW=1 kvar=0.0 \n'.format(
-                        name=name, bus=name))
+                    'New Load.{name}_Ph2 Bus1={bus}.2.4 Phases=1 Conn=wye Model=1 kV=0.23 kW=1 kvar=0.0 {limits} \n'.format(
+                        name=name, bus=name, limits=LOAD_VOLTAGE_LIMITS))
                 lines.append(
-                    'New Load.{name}_Ph3 Bus1={bus}.3.4 Phases=1 Conn=wye Model=1 kV=0.23 kW=1 kvar=0.0 \n'.format(
-                        name=name, bus=name))
+                    'New Load.{name}_Ph3 Bus1={bus}.3.4 Phases=1 Conn=wye Model=1 kV=0.23 kW=1 kvar=0.0 {limits} \n'.format(
+                        name=name, bus=name, limits=LOAD_VOLTAGE_LIMITS))
                 self.ems_list[e_connection.id].append(f"Load.{name}_Ph1")
                 self.ems_list[e_connection.id].append(f"Load.{name}_Ph2")
                 self.ems_list[e_connection.id].append(f"Load.{name}_Ph3")
+
+    def get_phases_of_building(self, building : esdl.Building) -> List[int]:
+        """Phases a home really has: the last character of the names of its ElectricityNetworks.
+        Falls back to all three phases when no network name ends in 1, 2 or 3."""
+        phases = set()
+        for network in self.get_assets_of_type(building.asset, esdl.ElectricityNetwork):
+            if network.name and network.name[-1] in "123":
+                phases.add(int(network.name[-1]))
+        if len(phases) == 0:
+            LOGGER.warning(f"Building {building.name}: no phase found in the names of its ElectricityNetworks, assuming phases 1, 2 and 3")
+            return [1, 2, 3]
+        return sorted(phases)
 
     def generate_trafos(self, assets : List[esdl.Asset], lines_to_write : List[str]) -> DssCircuitProperties:
         lines_to_write.append('\n! Trafo XFMRCodes \n')
@@ -337,10 +415,14 @@ class CalculationServiceLVNetwork(HelicsSimulationExecutor):
         
         self.set_load_flow_parameters(param_dict)
 
-        self.do_load_flow()
+        converged = self.do_load_flow(simulation_time)
 
         start = time.time()
         results = self.process_results()
+        results.converged = converged
+        if not self.checked_connection_voltages:
+            self.warn_about_connections_without_voltage()
+            self.checked_connection_voltages = True
         end = time.time()
         LOGGER.info(f"Processing results took {end - start} seconds")
         start = time.time()
@@ -379,80 +461,141 @@ class CalculationServiceLVNetwork(HelicsSimulationExecutor):
                     active_ckt_element.Properties[property_mapping["kvar"]].Val = reactive_load
 
 
-    def do_load_flow(self):
+    def do_load_flow(self, simulation_time : datetime = None) -> bool:
         LOGGER.debug('OpenDSS solve loadflow calculation')
         self.dss_engine.ActiveCircuit.Solution.Solve()
+        converged = bool(self.dss_engine.ActiveCircuit.Solution.Converged)
+        if not converged:
+            LOGGER.warning(f"Load flow did not converge at simulation time {simulation_time}")
+        return converged
+
+    def warn_about_connections_without_voltage(self):
+        """Log every connection bus that has a phase below NO_VOLTAGE_THRESHOLD_V, e.g. a home without a cable."""
+        bus_voltage_mag = self.dss_engine.ActiveCircuit.AllBusVmag
+        for bus, phases in self.connection_bus_phases.items():
+            low_phases = []
+            for phase in phases:
+                index = self.node_index.get(f"{bus}.{phase}")
+                voltage = bus_voltage_mag[index] if index is not None else 0.0
+                if voltage < NO_VOLTAGE_THRESHOLD_V:
+                    low_phases.append((phase, voltage))
+            if len(low_phases) > 0:
+                LOGGER.warning(f"Connection bus {bus} has no voltage (V < {NO_VOLTAGE_THRESHOLD_V} V) on phase(s) "
+                               f"{[phase for phase, _ in low_phases]}; check that the home is connected by a cable")
+
+    def get_phase_neutral_voltages(self, bus_volts : List[float]) -> dict:
+        """|V_phase - V_neutral| per phase the home has, from the complex node voltages (AllBusVolts)."""
+        result = {}
+        for bus, phases in self.connection_bus_phases.items():
+            neutral_index = self.node_index.get(f"{bus}.4")
+            v_neutral = complex(bus_volts[2 * neutral_index], bus_volts[2 * neutral_index + 1]) if neutral_index is not None else 0j
+            result[bus] = {}
+            for phase in phases:
+                phase_index = self.node_index.get(f"{bus}.{phase}")
+                if phase_index is None:
+                    continue
+                v_phase = complex(bus_volts[2 * phase_index], bus_volts[2 * phase_index + 1])
+                result[bus][phase] = abs(v_phase - v_neutral)
+        return result
 
     def process_results(self) -> PowerFlowResult:
         # Process results
+        active_circuit = self.dss_engine.ActiveCircuit
         BusVoltageMag = []
-        LineCurrentMag = []
-        LineCurrentAng = []
         TotalLineCurrentMag = []
         TotalLineCurrentLim = []
+        LinePhaseCurrents = []
         TransformerPower = []
         TransformerPowerLim = []
+        TransformerPhasePowers = []
 
-        # Phase voltage magnitudes for each bus:
+        # Phase voltage magnitudes (to ground) for each node:
         LOGGER.debug('Extract voltages')
-        for i in range(len(self.dss_engine.ActiveCircuit.AllBusVmag)):
-            BusVoltageMag.append(round(self.dss_engine.ActiveCircuit.AllBusVmag[i], 2))
+        bus_voltage_mag = active_circuit.AllBusVmag
+        BusVoltageMag = [round(v, 2) for v in bus_voltage_mag]
 
-        # Phase current magnitudes and angles for each line:
-        LOGGER.debug('Extract current magnitudes and angles')
+        # Phase-neutral voltages at the homes (complex subtraction):
+        bus_volts = active_circuit.AllBusVolts
+        ConnectionPhaseNeutralVoltages = self.get_phase_neutral_voltages(bus_volts)
+
+        # Phase current magnitudes for each line, terminal 1:
+        LOGGER.debug('Extract current magnitudes')
         for name in self.all_line_names:
-            self.dss_engine.ActiveCircuit.SetActiveElement(
-                'Line.{0}'.format(name))
-            Total_line_current = 0
-            for i in range(1, 4):
-                LineCurrentMag.append(
-                    round(self.dss_engine.ActiveCircuit.ActiveCktElement.CurrentsMagAng[(i - 1) * 2], 2))
-                LineCurrentAng.append(
-                    round(self.dss_engine.ActiveCircuit.ActiveCktElement.CurrentsMagAng[(i - 1) * 2 + 1], 2))
-                Total_line_current += round(self.dss_engine.ActiveCircuit.ActiveCktElement.CurrentsMagAng[(i - 1) * 2],
-                                            2)
-            TotalLineCurrentMag.append(Total_line_current)
-            TotalLineCurrentLim.append(float(self.dss_engine.ActiveCircuit.ActiveCktElement.NormalAmps))
+            active_circuit.SetActiveElement('Line.{0}'.format(name))
+            active_ckt_element = active_circuit.ActiveCktElement
+            currents_mag_ang = active_ckt_element.CurrentsMagAng
+            num_conductors = active_ckt_element.NumConductors
+            phase_currents = [currents_mag_ang[0], currents_mag_ang[2], currents_mag_ang[4]]
+            if num_conductors >= 4:
+                phase_currents.append(currents_mag_ang[6])
+            LinePhaseCurrents.append(phase_currents)
+            # Sum of the 3 phase magnitudes (kept for backwards compatibility; not for KPIs). Not rounded before the sum.
+            TotalLineCurrentMag.append(round(sum(phase_currents[:3]), 2))
+            TotalLineCurrentLim.append(float(active_ckt_element.NormalAmps))
 
-        # Apparent power for each transformer:
-        LOGGER.debug('Extract apparent power for each transformer')
-        self.dss_engine.ActiveCircuit.Transformers.First
-        for t in range(self.dss_engine.ActiveCircuit.Transformers.Count):
-            self.dss_engine.ActiveCircuit.SetActiveElement(
-                'Transformer.{0}'.format(self.dss_engine.ActiveCircuit.Transformers.AllNames[t]))
-            TransformerPower.append(round(math.sqrt(self.dss_engine.ActiveCircuit.ActiveElement.TotalPowers[0] ** 2 +
-                                                    self.dss_engine.ActiveCircuit.ActiveElement.TotalPowers[1] ** 2), 2))
-            TransformerPowerLim.append((self.dss_engine.ActiveCircuit.Transformers.kVA))
-            self.dss_engine.ActiveCircuit.Transformers.Next
+        # Power for each transformer:
+        LOGGER.debug('Extract power for each transformer')
+        transformers = active_circuit.Transformers
+        for name in self.all_transformer_names:
+            transformers.Name = name
+            transformers.Wdg = 1
+            active_circuit.SetActiveElement('Transformer.{0}'.format(name))
+            active_ckt_element = active_circuit.ActiveCktElement
+            total_powers = active_ckt_element.TotalPowers
+            TransformerPower.append(round(math.sqrt(total_powers[0] ** 2 + total_powers[1] ** 2), 2))
+            TransformerPowerLim.append(float(transformers.kVA))
 
-        return PowerFlowResult(BusVoltageMag, TotalLineCurrentMag, TransformerPower, TotalLineCurrentLim, TransformerPowerLim)
+            # Secondary side (terminal 2) per phase. OpenDSS gives the power INTO the element, so the sign is
+            # flipped: positive = towards the homes (import), negative = export.
+            powers = active_ckt_element.Powers
+            num_conductors = active_ckt_element.NumConductors
+            secondary_start = 2 * num_conductors
+            p = [-powers[secondary_start + 2 * k] for k in range(3)]
+            q = [-powers[secondary_start + 2 * k + 1] for k in range(3)]
+            TransformerPhasePowers.append(p + q)
+
+        return PowerFlowResult(BusVoltageMag, TotalLineCurrentMag, TransformerPower, TotalLineCurrentLim, TransformerPowerLim,
+                               LinePhaseCurrents, TransformerPhasePowers, ConnectionPhaseNeutralVoltages)
 
     def write_results_to_influx(self, esdl_id : EsdlId, simulation_time : datetime, power_flow_result : PowerFlowResult):
-        # Write results to influxdb
-        amount_of_node_values = len(power_flow_result.bus_voltage_mag)
-        amount_of_line_values = len(power_flow_result.total_line_current_mag) + len(power_flow_result.total_line_current_lim)
-        amount_of_transformer_values = len(power_flow_result.transformer_power) + len(power_flow_result.transformer_power_lim)
-        LOGGER.debug(f'Writing {amount_of_node_values} node values to influxdb')
-        LOGGER.debug(f'Writing {amount_of_line_values} line values to influxdb')
-        LOGGER.debug(f'Writing {amount_of_transformer_values} transformer values to influxdb')
-        LOGGER.debug(f'Writing a total of {sum([amount_of_line_values, amount_of_transformer_values, amount_of_node_values])} values to influxdb')
-        line_limit_names = [x + '_limit' for x in self.all_line_names]
+        # Write results to influxdb (measurement EnergySystem). See README for units, side and sign of every field.
+        amount_written = 0
+        def write(name : str, value : float):
+            nonlocal amount_written
+            self.influx_connector.set_time_step_data_point(esdl_id, name, simulation_time, value)
+            amount_written += 1
+        new_value = lambda value: round(float(value), OUTPUT_DECIMALS)
+
+        write("loadflow_converged", 1.0 if power_flow_result.converged else 0.0)
+
         for d in range(len(self.all_node_names)):
-            voltage_value = power_flow_result.bus_voltage_mag[d]
-            self.influx_connector.set_time_step_data_point(esdl_id, self.all_node_names[d],
-                                                      simulation_time, voltage_value)
-        for d in range(len(self.all_line_names)):
-            self.influx_connector.set_time_step_data_point(esdl_id, self.all_line_names[d],
-                                                          simulation_time, power_flow_result.total_line_current_mag[d])
-            self.influx_connector.set_time_step_data_point(esdl_id, line_limit_names[d], simulation_time,
-                                                          power_flow_result.total_line_current_lim[d])
-        for d in range(len(self.dss_engine.ActiveCircuit.Transformers.AllNames)):
-            name = self.dss_engine.ActiveCircuit.Transformers.AllNames[d]
-            self.influx_connector.set_time_step_data_point(esdl_id,
-                                                          self.dss_engine.ActiveCircuit.Transformers.AllNames[d],
-                                                          simulation_time, power_flow_result.transformer_power[d])
-            self.influx_connector.set_time_step_data_point(esdl_id, f"{name}_limit", simulation_time,
-                                                          power_flow_result.transformer_power_lim[d])
+            write(self.all_node_names[d], power_flow_result.bus_voltage_mag[d])
+
+        for d, name in enumerate(self.all_line_names):
+            write(name, power_flow_result.total_line_current_mag[d])
+            if name.lower() not in self.unrated_line_names:
+                write(f"{name}_limit", power_flow_result.total_line_current_lim[d])
+            if d < len(power_flow_result.line_phase_currents):
+                phase_currents = power_flow_result.line_phase_currents[d]
+                for phase in range(3):
+                    write(f"{name}_i{phase + 1}", new_value(phase_currents[phase]))
+                if len(phase_currents) > 3:
+                    write(f"{name}_in", new_value(phase_currents[3]))
+
+        for d, name in enumerate(self.all_transformer_names):
+            write(name, power_flow_result.transformer_power[d])
+            write(f"{name}_limit", power_flow_result.transformer_power_lim[d])
+            if d < len(power_flow_result.transformer_phase_powers):
+                phase_powers = power_flow_result.transformer_phase_powers[d]
+                for phase in range(3):
+                    write(f"{name}_p{phase + 1}", new_value(phase_powers[phase]))
+                    write(f"{name}_q{phase + 1}", new_value(phase_powers[3 + phase]))
+
+        for bus, voltages in power_flow_result.connection_phase_neutral_voltages.items():
+            for phase, voltage in voltages.items():
+                write(f"{bus}_vpn{phase}", new_value(voltage))
+
+        LOGGER.debug(f'Wrote a total of {amount_written} values to influxdb')
 
 if __name__ == "__main__":
     helics_simulation_executor = CalculationServiceLVNetwork()
