@@ -3,7 +3,7 @@
 This calculation service performs a load flow calculation based upon the active and reactive power dispatch for all of the household connections.
 
 ## Calculations
-
+-
 ### load_flow_current_step 
 
 Calculate load flow for the current timestep.
