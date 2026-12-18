@@ -13,6 +13,6 @@ COPY ./src/lvnetworkservice/LineCode.dss ./
 COPY ./src/lvnetworkservice/XFMRCode.dss ./
 RUN pip install -r requirements.txt
 RUN pip install ./
-RUN mkdir /opt/helics && curl -fsSL https://github.com/GMLC-TDC/HELICS/releases/download/v3.7.0/Helics-shared-3.7.0-Linux-x86_64.tar.gz | tar -xz --strip-components=1 -C /opt/helics && \
-    PYHELICS_INSTALL=/opt/helics
+RUN mkdir /opt/helics && curl -fsSL https://github.com/GMLC-TDC/HELICS/releases/download/v3.7.1/Helics-shared-3.7.1-Linux-x86_64.tar.gz | tar -xz --strip-components=1 -C /opt/helics
+ENV PYHELICS_INSTALL=/opt/helics
 ENTRYPOINT ["python3", "src/lvnetworkservice/lvnetworkservice.py"]
